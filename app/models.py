@@ -1162,6 +1162,9 @@ class OpenTable(Base):
     seats_free = Column(Integer, nullable=False, default=2, server_default="2")
     note = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    # Встреча на будущее (2026-12-09): когда собираемся; NULL у старых столов
+    # «здесь и сейчас» — тогда время = created_at.
+    starts_at = Column(DateTime, nullable=True, index=True)
     expires_at = Column(DateTime, nullable=False, index=True)
     closed_at = Column(DateTime, nullable=True)
 

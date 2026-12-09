@@ -1772,6 +1772,7 @@ class OpenTableCreateIn(BaseModel):
     seats_free: int = Field(2, ge=1, le=10)
     note: Optional[str] = Field(None, max_length=1000)
     ttl_hours: int = Field(2, ge=1, le=3)
+    starts_at: Optional[datetime] = None
 
 
 class OpenTableJoinOut(BaseModel):
@@ -1796,6 +1797,7 @@ class OpenTableOut(BaseModel):
     closed_at: Optional[datetime] = None
     is_expired: bool = False
     joins_count: int = 0
+    starts_at: Optional[datetime] = None
 
 
 class OpenTableDetailOut(OpenTableOut):

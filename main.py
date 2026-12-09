@@ -3700,6 +3700,16 @@ def startup():
         finally:
             _bfdb.close()
 
+    # MARK: open_tables.starts_at — встречи на будущее (2026-12-09)
+    if engine.dialect.name == "postgresql":
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql("ALTER TABLE open_tables ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP")
+                conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_open_tables_starts_at ON open_tables (starts_at)")
+        except Exception as _ot_exc:
+            import logging as _lg
+            _lg.getLogger(__name__).warning("open_tables.starts_at migration skipped: %s", _ot_exc)
+
     # MARK: analytics_events — продуктовая воронка / retention (2026-05-29)
     if engine.dialect.name == "postgresql":
         try:
@@ -5933,6 +5943,7 @@ def _open_table_common_fields(
         closed_at=table.closed_at,
         is_expired=bool(table.closed_at is not None or table.expires_at <= now),
         joins_count=joins_count,
+        starts_at=table.starts_at or table.created_at,
     )
 
 
@@ -5977,6 +5988,11 @@ def _has_fresh_checkin(db: Session, user_id: int, brand_id: str, hours: int = 6)
     return recent_visit is not None
 
 
+def _known_lounge_ids(db: Session) -> set:
+    rows = db.execute(sa_text("SELECT brand_id FROM lounge_catalog WHERE is_active = true")).fetchall()
+    return {r[0] for r in rows}
+
+
 def _get_active_open_table(db: Session, host_user_id: int, brand_id: str) -> Optional[OpenTable]:
     """The host's current active (not closed, not expired) table at
     `brand_id`, if any — a host may only have one open at a time per brand."""
@@ -6005,11 +6021,23 @@ def create_open_table(
     host = get_required_user(user)
     now = datetime.utcnow()
 
-    if not _has_fresh_checkin(db, host.id, brand_id):
-        raise HTTPException(403, "сначала отметься в заведении")
+    # 2026-12-09: «Собрать встречу» назначается заранее (завтра, в субботу),
+    # поэтому свежий чек-ин больше не обязателен — раньше любая встреча не
+    # «здесь и сейчас» получала 403. Защита от спама — одна активная на место.
+    if brand_id not in _known_lounge_ids(db):
+        raise HTTPException(404, "Заведение не найдено")
 
     if _get_active_open_table(db, host.id, brand_id):
         raise HTTPException(409, "У тебя уже есть открытый стол в этом заведении")
+
+    starts = now
+    if payload.starts_at is not None:
+        s = payload.starts_at
+        if s.tzinfo is not None:
+            s = s.astimezone(timezone.utc).replace(tzinfo=None)
+        if s < now - timedelta(minutes=15) or s > now + timedelta(days=14):
+            raise HTTPException(422, "Время встречи — от сейчас до двух недель вперёд")
+        starts = max(s, now)
 
     table = OpenTable(
         brand_id=brand_id,
@@ -6018,7 +6046,8 @@ def create_open_table(
         seats_free=payload.seats_free,
         note=(payload.note or "").strip() or None,
         created_at=now,
-        expires_at=now + timedelta(hours=payload.ttl_hours),
+        starts_at=starts,
+        expires_at=starts + timedelta(hours=payload.ttl_hours),
     )
     db.add(table)
     db.commit()
@@ -6066,25 +6095,18 @@ def list_nearby_open_tables(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Open (not closed, not expired) tables at lounges the current user is
-    subscribed to (LoungeSubscription), newest first, capped at 20. Expiry
-    is filtered lazily (expires_at > now) — no cron ever writes closed_at."""
-    current_user = get_required_user(user)
+    """All open (not closed, not expired) meetups, soonest first, capped at
+    50. Expiry is filtered lazily (expires_at > now) — no cron writes closed_at."""
+    # 2026-12-09: раньше — только места с push-подпиской (lounge_subscriptions),
+    # из-за чего своя только что созданная встреча не появлялась в карточке.
+    # Пока встреч мало — отдаём все предстоящие, ближайшие сверху.
+    get_required_user(user)
     now = datetime.utcnow()
 
-    subscribed_brand_ids = [
-        row[0] for row in db.query(LoungeSubscription.brand_id).filter(
-            LoungeSubscription.user_id == current_user.id,
-        ).all()
-    ]
-    if not subscribed_brand_ids:
-        return []
-
     tables = db.query(OpenTable).filter(
-        OpenTable.brand_id.in_(subscribed_brand_ids),
         OpenTable.closed_at.is_(None),
         OpenTable.expires_at > now,
-    ).order_by(OpenTable.created_at.desc()).limit(20).all()
+    ).order_by(func.coalesce(OpenTable.starts_at, OpenTable.created_at).asc()).limit(50).all()
 
     return [open_table_to_out(t, db) for t in tables]
 
