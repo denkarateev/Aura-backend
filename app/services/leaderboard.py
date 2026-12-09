@@ -38,6 +38,9 @@ except Exception:  # pragma: no cover — fallback to fixed +03:00
 
 from app.models import Favorite, Mix, User, UserMedal
 
+# Аккаунты редакции — вне топа и медалей.
+EDITORIAL_USERNAMES = ("ember",)
+
 logger = logging.getLogger(__name__)
 
 MEDALS_BY_RANK = {1: "gold", 2: "silver", 3: "bronze"}
@@ -163,6 +166,11 @@ def top_mixes_in_window(
         db.query(Mix, period_likes.c.likes_in_period)
         .join(period_likes, period_likes.c.mid == Mix.id)
         .filter((Mix.status == "public") | (Mix.status.is_(None)))
+        # Редакционные подборки (@ember) не соревнуются с пользователями и
+        # не забирают медали тройки (2026-12-09).
+        .filter(~Mix.author_id.in_(
+            db.query(User.id).filter(User.username.in_(EDITORIAL_USERNAMES))
+        ))
         .order_by(period_likes.c.likes_in_period.desc(), Mix.created_at.desc(), Mix.id.asc())
         .limit(limit)
         .all()
