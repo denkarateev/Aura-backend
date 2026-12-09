@@ -2852,26 +2852,31 @@ def startup():
                 ON lounge_promos (brand_id, title)
                 """
             )
-            # Seed — Garden Lounge 3 promos from design
+            conn.exec_driver_sql(
+                "ALTER TABLE lounge_promos ADD COLUMN IF NOT EXISTS source_url VARCHAR(512)"
+            )
+            # Seed — Garden Lounge: три акции, которые заведение само
+            # публикует в «Афише» на gardenlounges.ru (сверено 2026-12-09).
+            # Заголовок — сама выгода, описание — условия одной строкой.
             # Note: %% because exec_driver_sql uses % as param placeholder
             conn.exec_driver_sql(
                 """
                 INSERT INTO lounge_promos
                     (brand_id, title, description, discount_percent, discount_text,
-                     icon_name, sort_order, active)
+                     icon_name, source_url, sort_order, active)
                 VALUES
                   ('garden_lounge_korolev',
-                   'Счастливые часы',
-                   'Посетите заведение в будни до 18:00 и получите привилегию -25%%.',
-                   25, '-25%%', 'clock.fill', 0, TRUE),
+                   '−25%% в счастливые часы',
+                   'По будням до 18:00',
+                   25, '−25%%', 'clock.fill', 'https://gardenlounges.ru/', 0, TRUE),
                   ('garden_lounge_korolev',
-                   '-10%% за отзыв',
-                   'Дарим скидку 10%% за отзыв — нам важно ваше мнение и мы хотим становиться лучше.',
-                   10, '-10%%', 'star.fill', 1, TRUE),
+                   '−10%% за отзыв',
+                   'За отзыв о заведении',
+                   10, '−10%%', 'star.fill', 'https://gardenlounges.ru/', 1, TRUE),
                   ('garden_lounge_korolev',
-                   '-15%% в день рождения',
-                   'Дарим скидку 15%% в ваш День рождения. Предложение действует 7 дней до и 7 дней после вашего Дня рождения.',
-                   15, '-15%%', 'gift.fill', 2, TRUE)
+                   '−15%% в день рождения',
+                   'За 7 дней до и 7 дней после дня рождения',
+                   15, '−15%%', 'gift.fill', 'https://gardenlounges.ru/', 2, TRUE)
                 ON CONFLICT (brand_id, title) DO NOTHING
                 """
             )
@@ -4730,6 +4735,7 @@ def create_lounge_promo(
         discount_percent=payload.discount_percent,
         discount_text=payload.discount_text,
         icon_name=payload.icon_name,
+        source_url=payload.source_url,
         active=payload.active,
         sort_order=payload.sort_order,
     )

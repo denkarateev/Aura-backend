@@ -1159,6 +1159,7 @@ class LoungePromoOut(BaseModel):
     discount_percent: Optional[int] = None
     discount_text: Optional[str] = None
     icon_name: Optional[str] = None
+    source_url: Optional[str] = None
     active: bool
     sort_order: int
     created_at: Optional[datetime] = None
@@ -1174,6 +1175,7 @@ class LoungePromoIn(BaseModel):
     discount_percent: Optional[int] = None
     discount_text: Optional[str] = None
     icon_name: Optional[str] = None
+    source_url: Optional[str] = None
     active: bool = True
     sort_order: int = 0
 
@@ -1184,6 +1186,7 @@ class LoungePromoUpdateIn(BaseModel):
     discount_percent: Optional[int] = None
     discount_text: Optional[str] = None
     icon_name: Optional[str] = None
+    source_url: Optional[str] = None
     active: Optional[bool] = None
     sort_order: Optional[int] = None
 

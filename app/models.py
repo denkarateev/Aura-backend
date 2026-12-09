@@ -811,6 +811,9 @@ class LoungePromo(Base):
     discount_percent = Column(Integer, nullable=True)       # optional 0-100
     discount_text = Column(String(64), nullable=True)       # e.g. "-25%", "+bonus"
     icon_name = Column(String(64), nullable=True)           # SF Symbol: "clock.fill", "star.fill", "gift.fill"
+    # Где заведение само публикует акцию (сайт, карточка на Картах). Ember
+    # акций не обещает: в ленте они идут как «по данным заведения» со ссылкой.
+    source_url = Column(String(512), nullable=True)
     active = Column(Boolean, default=True, nullable=False)
     sort_order = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
