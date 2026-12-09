@@ -1,7 +1,7 @@
 import re
-import secrets
 import uuid
 import random
+import secrets
 import string
 import asyncio
 import urllib.parse
@@ -10,7 +10,7 @@ import hashlib
 import bcrypt
 import os
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from typing import List, Optional
 
@@ -20,7 +20,7 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, text as sa_text
 from sqlalchemy.exc import IntegrityError
@@ -43,6 +43,7 @@ from app.core.config import (
     RATING_LEVELS,
     REWARD_RULES,
     SECRET_KEY,
+    SHOP_ITEMS,
     TIP_MIN_PAYOUT_RUB,
     TIP_PLATFORM_COMMISSION_PERCENT,
     YOOKASSA_PAYOUT_ACCOUNT_ID,
@@ -70,6 +71,8 @@ from app.models import (
     EventRSVP,
     Favorite,
     FeaturedSlot,
+    IikoIntegration,
+    IikoWebhookEvent,
     LoungeAdminMeta,
     LoungeAssets,
     LoungeBundle,
@@ -116,6 +119,7 @@ from app.schemas import (
     DuelJoinIn,
     DuelStateOut,
     AdminBanIn,
+    ApplyReferralRequest,
     AdminDashboardOut,
     AdminDashboardStatsOut,
     AdminMixRowOut,
@@ -287,6 +291,15 @@ from app.schemas import (
     HomeOfferLoungeOut,
     HomeOffersOut,
     MasterTipIn,
+    IikoIntegrationIn,
+    IikoIntegrationOut,
+    IikoTestOut,
+    IikoWebhookEventOut,
+    IikoWebhookEventsOut,
+    ContentGenerateOut,
+    ContentDraftOut,
+    ContentDraftsOut,
+    ContentReviewIn,
     OpenTableCreateIn,
     OpenTableDetailOut,
     OpenTableEligibilityOut,
@@ -299,6 +312,13 @@ from app.schemas import (
     PrizeRedeemConfirmOut,
 )
 from app.services.subscriptions import check_event_limit, check_guest_limit, check_push_limit, get_active_tier, require_tier
+from app.services.iiko.client import (
+    IikoApiError,
+    get_access_token as iiko_get_access_token,
+    get_organizations as iiko_get_organizations,
+    get_terminal_groups as iiko_get_terminal_groups,
+    invalidate_token as iiko_invalidate_token,
+)
 
 # -------------------------------------------------------------------
 # UTILS
@@ -654,6 +674,19 @@ def activity_to_out(activity: UserActivity) -> UserActivityOut:
         rating_delta=activity.rating_delta,
         created_at=activity.created_at
     )
+
+
+def normalize_referrer_code(raw_code: str) -> str:
+    """ON-8/#92: strip optional «HOOKA3-» prefix (case-insensitive) and
+    surrounding whitespace from a referral code. Callers still need to
+    lower() before comparing against User.username (DB stores original
+    case). Shared between /signup and /users/me/apply-referral so both
+    paths normalize identically.
+    """
+    code = (raw_code or "").strip()
+    if code.upper().startswith("HOOKA3-"):
+        code = code[7:]
+    return code.strip()
 
 
 def record_progress_event(
@@ -1317,6 +1350,54 @@ def _decode_json_text(raw: Optional[str], fallback):
         return fallback
 
 
+def _extract_rrule(raw) -> Optional[str]:
+    """Достаёт RRULE-строку (FREQ=...) из поля recurrence — сырой строки или JSON."""
+    if not raw:
+        return None
+    if not isinstance(raw, str):
+        raw = str(raw)
+    s = raw.strip()
+    if not s:
+        return None
+    if "FREQ=" in s and not s.startswith("{") and not s.startswith("["):
+        return s.strip('"')
+    try:
+        v = json.loads(s)
+    except Exception:
+        return s if "FREQ=" in s else None
+    if isinstance(v, str) and "FREQ=" in v:
+        return v
+    if isinstance(v, dict):
+        for k in ("rrule", "rule", "value"):
+            cand = v.get(k)
+            if isinstance(cand, str) and "FREQ=" in cand:
+                return cand
+    return None
+
+
+def _project_event_dates(starts_at, ends_at, rrule_str, now):
+    """Для повторяющихся событий возвращает (start, end) текущего/ближайшего
+    вхождения >= now, чтобы клиентские фильтры по абсолютной дате не прятали их.
+    При любой ошибке возвращает исходные даты — сериализация события не падает."""
+    try:
+        from dateutil.rrule import rrulestr
+        if starts_at is None:
+            return starts_at, ends_at
+        dtstart = starts_at if starts_at.tzinfo else starts_at.replace(tzinfo=timezone.utc)
+        duration = (ends_at - starts_at) if ends_at else None
+        rule = rrulestr(rrule_str, dtstart=dtstart)
+        prev = rule.before(now, inc=True)
+        if prev is not None and duration is not None and (prev + duration) >= now:
+            occ = prev  # вхождение идёт прямо сейчас
+        else:
+            occ = rule.after(now, inc=True) or prev
+        if occ is None:
+            return starts_at, ends_at
+        return occ, (occ + duration if duration is not None else ends_at)
+    except Exception:
+        return starts_at, ends_at
+
+
 def _event_to_out(event: Event, current_user_id: Optional[int], db: Session) -> EventOut:
     going_count = db.query(EventRSVP).filter(
         EventRSVP.event_id == event.id,
@@ -1330,6 +1411,16 @@ def _event_to_out(event: Event, current_user_id: Optional[int], db: Session) -> 
             EventRSVP.going == True,  # noqa: E712
         ).first() is not None
 
+    # Повторяющиеся события (recurrence) проецируем на ближайшее вхождение >= now,
+    # т.к. клиентские фильтры афиши/профиля сравнивают абсолютные даты и иначе
+    # прячут регулярное событие после первого дня.
+    _starts, _ends = event.starts_at, event.ends_at
+    _rrule = _extract_rrule(event.recurrence)
+    if _rrule:
+        _starts, _ends = _project_event_dates(
+            event.starts_at, event.ends_at, _rrule, datetime.now(timezone.utc)
+        )
+
     return EventOut(
         id=str(event.id),
         title=event.title,
@@ -1338,8 +1429,8 @@ def _event_to_out(event: Event, current_user_id: Optional[int], db: Session) -> 
         mood=event.mood or "warm",
         lounge_id=event.lounge_id,
         venue_title=event.venue_title,
-        starts_at=event.starts_at,
-        ends_at=event.ends_at,
+        starts_at=_starts,
+        ends_at=_ends,
         recurrence=_decode_json_text(event.recurrence, None),
         cover_image_url=event.cover_image_url,
         price_text=event.price_text,
@@ -1848,10 +1939,335 @@ os.makedirs(_STATIC_ROOT, exist_ok=True)
 app.mount("/static", StaticFiles(directory=_STATIC_ROOT), name="static")
 
 
+# ---------------------------------------------------------------------------
+# MARK: Daily owner digest helper
+# Called by APScheduler every day at 09:00 MSK.
+# For every brand that has a lounge_owner_credentials row with a linked user_id,
+# aggregates yesterday's stats from lounge_visits + bonus_redemptions and sends
+# an APNs push to that owner user.
+# ---------------------------------------------------------------------------
+
+def _send_owner_daily_digest(
+    db: "Session",
+    target_date=None,
+    brand_filter: Optional[str] = None,
+    do_push: bool = True,
+    bypass_claim: bool = False,
+) -> list:
+    """Fan-out daily digest pushes to all lounge owners.
+
+    Окно суток — Europe/Moscow (МСК = UTC+3); в БД метки UTC.
+    Межворкерная защита от дублей — паттерн user_medals: UNIQUE(brand_id,
+    digest_date) в lounge_daily_digests; пуш шлёт только воркер, чей INSERT
+    прошёл (claim). bypass_claim=True — для ручного /admin/digest/run.
+    Возвращает список словарей с цифрами по каждому обработанному заведению.
+    """
+    import logging as _lg
+
+    _log = _lg.getLogger(__name__)
+
+    from datetime import timedelta as _td
+    from sqlalchemy import func as _func
+
+    now_msk = datetime.utcnow() + _td(hours=3)
+    digest_date = target_date or (now_msk.date() - _td(days=1))
+    # Сутки МСК в UTC-наивных границах: [00:00 МСК − 3ч; +24ч)
+    day_start = datetime.combine(digest_date, datetime.min.time()) - _td(hours=3)
+    day_end = day_start + _td(days=1)
+
+    try:
+        creds_q = db.query(LoungeOwnerCredentials).filter(
+            LoungeOwnerCredentials.user_id.isnot(None)
+        )
+        if brand_filter:
+            creds_q = creds_q.filter(LoungeOwnerCredentials.brand_id == brand_filter)
+        creds_rows = creds_q.all()
+    except Exception as exc:
+        _log.error("digest: failed to query lounge_owner_credentials: %s", exc)
+        return []
+
+    if not creds_rows:
+        _log.info("digest: no lounge owner creds found, skipping")
+        return []
+
+    from app.push import send_push_to_user
+
+    results = []
+    sent = 0
+    for creds in creds_rows:
+        brand_id = creds.brand_id
+        owner_user_id = creds.user_id
+
+        try:
+            # Claim строки журнала: при 2+ gunicorn-воркерах cron сработает в
+            # каждом, но INSERT пройдёт только у одного — остальные выходят.
+            if bypass_claim:
+                db.execute(sa_text(
+                    "INSERT INTO lounge_daily_digests (brand_id, digest_date) "
+                    "VALUES (:b, :d) ON CONFLICT (brand_id, digest_date) DO NOTHING"
+                ), {"b": brand_id, "d": digest_date})
+                db.commit()
+            else:
+                claimed = db.execute(sa_text(
+                    "INSERT INTO lounge_daily_digests (brand_id, digest_date) "
+                    "VALUES (:b, :d) ON CONFLICT (brand_id, digest_date) DO NOTHING "
+                    "RETURNING id"
+                ), {"b": brand_id, "d": digest_date}).first()
+                db.commit()
+                if claimed is None:
+                    continue  # другой воркер уже обработал эту пару
+
+            visit_agg = db.query(
+                _func.count(LoungeVisit.id).label("visit_count"),
+                _func.coalesce(_func.sum(LoungeVisit.bill_amount), 0).label("total_bill"),
+                _func.coalesce(_func.sum(LoungeVisit.bonus_awarded), 0).label("total_bonus"),
+            ).filter(
+                LoungeVisit.brand_id == brand_id,
+                LoungeVisit.created_at >= day_start,
+                LoungeVisit.created_at < day_end,
+            ).one()
+
+            redeem_agg = db.query(
+                _func.count(BonusRedemption.id).label("redeem_count"),
+                _func.coalesce(_func.sum(BonusRedemption.amount_rub), 0).label("redeemed_rub"),
+            ).filter(
+                BonusRedemption.brand_id == brand_id,
+                BonusRedemption.created_at >= day_start,
+                BonusRedemption.created_at < day_end,
+            ).one()
+
+            # Новые гости: первый визит именно в ЭТО заведение пришёлся на окно
+            new_guests = db.execute(sa_text(
+                "SELECT COUNT(*) FROM ("
+                " SELECT user_id, MIN(created_at) AS first_visit"
+                " FROM lounge_visits WHERE brand_id = :b GROUP BY user_id"
+                ") t WHERE first_visit >= :s AND first_visit < :e"
+            ), {"b": brand_id, "s": day_start, "e": day_end}).scalar() or 0
+
+            visit_count = visit_agg.visit_count or 0
+            total_bill = visit_agg.total_bill or 0
+            total_bonus = visit_agg.total_bonus or 0
+            redeem_count = redeem_agg.redeem_count or 0
+            redeemed_rub = redeem_agg.redeemed_rub or 0
+
+            db.execute(sa_text(
+                "UPDATE lounge_daily_digests SET visit_count=:vc, total_bill=:tb, "
+                "bonus_accrued=:ba, redeem_count=:rc, redeemed_rub=:rr, new_guests=:ng "
+                "WHERE brand_id=:b AND digest_date=:d"
+            ), {"vc": visit_count, "tb": total_bill, "ba": total_bonus,
+                "rc": redeem_count, "rr": redeemed_rub, "ng": new_guests,
+                "b": brand_id, "d": digest_date})
+            db.commit()
+
+            pushed = False
+            has_activity = visit_count > 0 or redeem_count > 0
+            if has_activity and do_push:
+                display_title = db.execute(sa_text(
+                    "SELECT profile_json->>'title' FROM lounge_catalog WHERE brand_id = :b"
+                ), {"b": brand_id}).scalar() or brand_id
+
+                day_label = digest_date.strftime("%d.%m")
+                title = f"{display_title}: дайджест за {day_label}"
+                parts = [f"Чек-ины: {visit_count} · счёт {total_bill:,} ₽ · начислено {total_bonus}"]
+                if redeem_count > 0:
+                    parts.append(f"списано {redeem_count} ({redeemed_rub:,} ₽)")
+                if new_guests > 0:
+                    parts.append(f"новых гостей: {new_guests}")
+                body = " · ".join(parts)
+
+                payload = {
+                    "type": "owner_daily_digest",
+                    "brand_id": brand_id,
+                    "date": digest_date.isoformat(),
+                    "visit_count": visit_count,
+                    "total_bill": total_bill,
+                    "total_bonus_awarded": total_bonus,
+                    "redeem_count": redeem_count,
+                    "redeemed_rub": redeemed_rub,
+                    "new_guests": new_guests,
+                }
+
+                count = send_push_to_user(
+                    db,
+                    owner_user_id,
+                    title=title,
+                    body=body,
+                    payload=payload,
+                )
+                if count > 0:
+                    pushed = True
+                    sent += 1
+                    db.execute(sa_text(
+                        "UPDATE lounge_daily_digests SET pushed = TRUE "
+                        "WHERE brand_id=:b AND digest_date=:d"
+                    ), {"b": brand_id, "d": digest_date})
+                    db.commit()
+                else:
+                    _log.debug("digest: owner %s (%s) has no device tokens", owner_user_id, brand_id)
+
+            results.append({
+                "brand_id": brand_id,
+                "digest_date": digest_date.isoformat(),
+                "visit_count": visit_count,
+                "total_bill": total_bill,
+                "bonus_accrued": total_bonus,
+                "redeem_count": redeem_count,
+                "redeemed_rub": redeemed_rub,
+                "new_guests": new_guests,
+                "pushed": pushed,
+            })
+
+        except Exception as exc:
+            db.rollback()
+            _log.error("digest: error for brand %s: %s", brand_id, exc)
+            continue
+
+    _log.info(
+        "digest: done for %s — brands=%d pushed=%d",
+        digest_date.isoformat(), len(results), sent,
+    )
+    return results
+
+
+def _send_event_reminders(db: "Session", target_date=None, do_push: bool = True) -> list:
+    """Дневное напоминание о событиях: для каждого заведения с событием СЕГОДНЯ
+    (по МСК, с учётом recurrence) пушит гостям лаунжа «Сегодня: {событие} в HH:MM».
+    Дедуп через event_reminders_sent (brand_id, reminder_date). Никогда не падает."""
+    import logging as _lg
+    from datetime import timedelta as _td
+    _log = _lg.getLogger(__name__)
+
+    def _to_msk(dt):
+        if dt is None:
+            return None
+        base = dt.astimezone(timezone.utc).replace(tzinfo=None) if getattr(dt, "tzinfo", None) else dt
+        return base + _td(hours=3)
+
+    now_aware = datetime.now(timezone.utc)
+    today = target_date or _to_msk(now_aware).date()
+
+    try:
+        events = db.query(Event).all()
+    except Exception as exc:
+        _log.error("event reminders: query failed: %s", exc)
+        return []
+
+    by_lounge: dict = {}
+    for ev in events:
+        if not ev.lounge_id or not ev.starts_at:
+            continue
+        s = ev.starts_at
+        rrule = _extract_rrule(ev.recurrence)
+        if rrule:
+            try:
+                s, _ = _project_event_dates(ev.starts_at, ev.ends_at, rrule, now_aware)
+            except Exception:
+                s = ev.starts_at
+        if _to_msk(s).date() == today:
+            by_lounge.setdefault(ev.lounge_id, []).append((ev, s))
+
+    if not by_lounge:
+        _log.info("event reminders: nothing today (%s)", today)
+        return []
+
+    results, sent = [], 0
+    for brand_id, evs in by_lounge.items():
+        try:
+            if do_push:
+                claimed = db.execute(sa_text(
+                    "INSERT INTO event_reminders_sent (brand_id, reminder_date) VALUES (:b,:d) "
+                    "ON CONFLICT (brand_id, reminder_date) DO NOTHING RETURNING id"
+                ), {"b": brand_id, "d": today}).first()
+                db.commit()
+                if claimed is None:
+                    continue  # уже слали сегодня (или другой воркер)
+            venue = db.execute(sa_text(
+                "SELECT profile_json->>'title' FROM lounge_catalog WHERE brand_id=:b"
+            ), {"b": brand_id}).scalar() or (evs[0][0].venue_title or brand_id)
+            evs.sort(key=lambda x: x[1])
+            parts = [f"{(ev.title or '').strip()} в {_to_msk(s).strftime('%H:%M')}" for ev, s in evs[:3]]
+            body = "Сегодня: " + " · ".join(parts)
+            uids = [uid for (uid,) in db.query(LoungeGuestLoyalty.user_id).filter(
+                LoungeGuestLoyalty.brand_id == brand_id).distinct().limit(5000).all()]
+            n = 0
+            if do_push and uids:
+                import asyncio as _aio
+                from app.push import send_push_fanout_async
+                n = _aio.run(send_push_fanout_async(
+                    db, uids, f"Афиша · {venue}", body,
+                    payload={"type": "event", "event_id": evs[0][0].id, "lounge_id": brand_id}))
+                sent += 1
+            results.append({"brand_id": brand_id, "venue": venue, "body": body,
+                            "recipients": len(uids), "pushed": n})
+        except Exception as exc:
+            db.rollback()
+            _log.error("event reminders: error %s: %s", brand_id, exc)
+            continue
+
+    _log.info("event reminders: %s lounges=%d pushed=%d", today, len(results), sent)
+    return results
+
+
 @app.on_event("startup")
 def startup():
     Base.metadata.create_all(bind=engine)
     with engine.begin() as conn:
+        # Tobacco catalog is queried via raw SQL below, so SQLAlchemy's
+        # metadata cannot create these tables on an empty local database.
+        # Keep the schema here with the other idempotent startup migrations.
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS tobacco_flavors (
+                id SERIAL PRIMARY KEY,
+                brand TEXT NOT NULL,
+                name TEXT NOT NULL,
+                category TEXT,
+                strength INTEGER,
+                description TEXT,
+                image_url TEXT,
+                color TEXT,
+                source TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_tobacco_flavors_brand_name UNIQUE (brand, name)
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS tobacco_mix_templates (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                primary_brand TEXT NOT NULL,
+                mood TEXT,
+                description TEXT,
+                strength_score INTEGER,
+                image_url TEXT,
+                source TEXT NOT NULL DEFAULT 'community',
+                source_url TEXT,
+                external_id TEXT NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS tobacco_mix_template_ingredients (
+                template_id INTEGER NOT NULL REFERENCES tobacco_mix_templates(id) ON DELETE CASCADE,
+                flavor_id INTEGER REFERENCES tobacco_flavors(id) ON DELETE SET NULL,
+                brand TEXT NOT NULL,
+                flavor_name TEXT NOT NULL,
+                percentage INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (template_id, position)
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE INDEX IF NOT EXISTS ix_tobacco_flavors_brand ON tobacco_flavors (brand)
+            """
+        )
+
         # MARK: lounge_assets — created by create_all if new DB, or via ALTER for existing prod
         conn.exec_driver_sql(
             """
@@ -2494,6 +2910,16 @@ def startup():
                 """
             )
 
+    # MARK: users.referred_by_user_id — #92 referral idempotency guard (2026-07-03)
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                """
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS referred_by_user_id INTEGER REFERENCES users(id)
+                """
+            )
+
     # MARK: user_activities.event_key — TOK-2 idempotent award ledger (2026-07-15)
     # Concurrent workers can both enter startup, so a benign DDL race must not
     # prevent the application from starting.
@@ -2864,6 +3290,44 @@ def startup():
             ):
                 conn.exec_driver_sql(_ix_sql)
 
+    # MARK: content_drafts — SMM content factory (2026-06-20)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                """
+                CREATE TABLE IF NOT EXISTS content_drafts (
+                    id          SERIAL PRIMARY KEY,
+                    batch_id    VARCHAR(64) NOT NULL,
+                    brand_id    VARCHAR(128),
+                    channel     VARCHAR(256),
+                    platform    VARCHAR(32),
+                    headline    TEXT,
+                    caption     TEXT,
+                    hashtags    JSONB DEFAULT '[]',
+                    image_prompt TEXT,
+                    best_time   VARCHAR(128),
+                    cta         TEXT,
+                    status      VARCHAR(16) NOT NULL DEFAULT 'draft',
+                    compliance_note TEXT,
+                    created_at  TIMESTAMPTZ DEFAULT now(),
+                    posted_at   TIMESTAMPTZ
+                )
+                """
+            )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_content_drafts_status_created "
+                "ON content_drafts (status, created_at DESC)"
+            )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_content_drafts_batch_id "
+                "ON content_drafts (batch_id)"
+            )
+    except Exception as _content_migration_exc:
+        import logging as _lg
+        _lg.getLogger(__name__).warning(
+            "content_drafts migration skipped: %s", _content_migration_exc
+        )
+
     # MARK: APScheduler — weekly + monthly medal grant.
     # We start a per-worker BackgroundScheduler. With multiple gunicorn
     # workers the unique constraint on user_medals guarantees idempotency:
@@ -2912,6 +3376,124 @@ def startup():
             max_instances=1,
             coalesce=True,
         )
+        # MARK: daily owner digest job — 09:00 Moscow time every day
+        def _run_daily_digest():
+            session = SessionLocal()
+            try:
+                _send_owner_daily_digest(session)
+            except Exception as exc:  # pragma: no cover
+                import logging as _lg
+                _lg.getLogger(__name__).exception("daily digest failed: %s", exc)
+            finally:
+                session.close()
+
+        _medal_scheduler.add_job(
+            _run_daily_digest,
+            CronTrigger(hour=9, minute=0, timezone="Europe/Moscow"),
+            id="owner_daily_digest",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+        # MARK: weekly content generation — каждый пн 10:00 МСК
+        def _run_content_weekly():
+            import logging as _lg
+            _cw_log = _lg.getLogger(__name__)
+            session = SessionLocal()
+            try:
+                # Защита от мультиворкера: pg_try_advisory_lock — берёт только один воркер
+                lock_res = session.execute(
+                    sa_text("SELECT pg_try_advisory_lock(hashtext('ember_content_weekly'))")
+                ).scalar()
+                if not lock_res:
+                    _cw_log.info("content_weekly: advisory lock not acquired, skipping (another worker runs)")
+                    return
+                from app.services.content_factory import generate_batch as _gen_batch
+                _batch_id = "weekly-" + datetime.utcnow().strftime("%Y-%m-%d")
+                count = _gen_batch(session, _batch_id)
+                _cw_log.info("content_weekly: batch %s done, %d drafts created", _batch_id, count)
+            except Exception as exc:
+                _cw_log.exception("content_weekly generate failed: %s", exc)
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
+        _medal_scheduler.add_job(
+            _run_content_weekly,
+            CronTrigger(day_of_week="mon", hour=10, minute=0, timezone="Europe/Moscow"),
+            id="content_weekly_generate",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+        # MARK: daily Telegram drip — 18:30 МСК, публикует один одобренный черновик Ember-канала
+        def _run_content_autopost_drip():
+            import logging as _lg
+            _ap_log = _lg.getLogger(__name__)
+            session = SessionLocal()
+            try:
+                # Защита от мультиворкера: берёт только один воркер
+                lock_res = session.execute(
+                    sa_text("SELECT pg_try_advisory_lock(hashtext('ember_content_autopost'))")
+                ).scalar()
+                if not lock_res:
+                    _ap_log.info("content_autopost_drip: advisory lock not acquired, skipping")
+                    return
+                from app.services.content_factory import auto_post_one_approved as _auto_post
+                posted_id = _auto_post(session)
+                if posted_id is not None:
+                    _ap_log.info("content_autopost_drip: posted draft id=%d", posted_id)
+                else:
+                    _ap_log.info("content_autopost_drip: no approved drafts to post")
+            except Exception as exc:
+                _ap_log.exception("content_autopost_drip failed: %s", exc)
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
+        _medal_scheduler.add_job(
+            _run_content_autopost_drip,
+            CronTrigger(hour=18, minute=30, timezone="Europe/Moscow"),
+            id="content_autopost_drip",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+        def _run_event_reminders():
+            session = SessionLocal()
+            try:
+                locked = session.execute(
+                    sa_text("SELECT pg_try_advisory_lock(hashtext('ember_event_reminders'))")
+                ).scalar()
+                if not locked:
+                    return
+                try:
+                    _send_event_reminders(session)
+                finally:
+                    session.execute(sa_text("SELECT pg_advisory_unlock(hashtext('ember_event_reminders'))"))
+                    session.commit()
+            except Exception as exc:
+                import logging as _lg
+                _lg.getLogger(__name__).exception("event reminders job failed: %s", exc)
+            finally:
+                session.close()
+
+        _medal_scheduler.add_job(
+            _run_event_reminders,
+            CronTrigger(hour=11, minute=0, timezone="Europe/Moscow"),
+            id="event_reminders_daily",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
         _medal_scheduler.start()
         # Stash on app.state so tests / future shutdown hook can grab it.
         app.state.medal_scheduler = _medal_scheduler
@@ -3082,7 +3664,10 @@ def startup():
             _myata_existing = _bfdb.execute(
                 sa_text("SELECT brand_id FROM lounge_owner_credentials WHERE brand_id = 'myata_platinum'")
             ).first()
-            if not _myata_existing:
+            # на свежей базе юзера 92 нет — FK-ошибка закрывала соединение
+            # и рушила следующие миграции (iiko, owner digest)
+            _myata_user = _bfdb.execute(sa_text("SELECT 1 FROM users WHERE id = 92")).first()
+            if not _myata_existing and _myata_user:
                 _bfdb.execute(
                     sa_text(
                         """
@@ -3257,6 +3842,89 @@ def startup():
                 "master_tips v2 migration skipped: %s", _tips2_exc
             )
 
+        # MARK: iiko Cloud integration — Phase 1 (2026-06-02)
+        # Tables created by create_all() on a fresh DB; ALTER TABLE for existing prod.
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(
+                    """
+                    CREATE TABLE IF NOT EXISTS iiko_integrations (
+                        id SERIAL PRIMARY KEY,
+                        brand_id VARCHAR(128) NOT NULL UNIQUE,
+                        api_login VARCHAR(256) NOT NULL,
+                        organization_id VARCHAR(128),
+                        webhook_secret VARCHAR(64) NOT NULL,
+                        enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMP NOT NULL DEFAULT now(),
+                        updated_at TIMESTAMP NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_iiko_integrations_brand_id ON iiko_integrations (brand_id)"
+                )
+                conn.exec_driver_sql(
+                    """
+                    CREATE TABLE IF NOT EXISTS iiko_webhook_events (
+                        id SERIAL PRIMARY KEY,
+                        brand_id VARCHAR(128),
+                        event_type VARCHAR(128) NOT NULL,
+                        payload JSONB NOT NULL DEFAULT '{}',
+                        iiko_order_id VARCHAR(128),
+                        received_at TIMESTAMP NOT NULL DEFAULT now(),
+                        processed BOOLEAN NOT NULL DEFAULT FALSE
+                    )
+                    """
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_iiko_webhook_events_brand_id ON iiko_webhook_events (brand_id)"
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_iiko_webhook_events_event_type ON iiko_webhook_events (event_type)"
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_iiko_webhook_events_received_at ON iiko_webhook_events (received_at DESC)"
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_iiko_webhook_events_order_id ON iiko_webhook_events (iiko_order_id) WHERE iiko_order_id IS NOT NULL"
+                )
+        except Exception as _iiko_mig_exc:
+            import logging as _lg
+            _lg.getLogger(__name__).warning(
+                "iiko integration migration skipped: %s", _iiko_mig_exc
+            )
+
+        # MARK: owner daily digest — журнал + межворкерный дедуп (2026-06-13)
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(
+                    """
+                    CREATE TABLE IF NOT EXISTS lounge_daily_digests (
+                        id SERIAL PRIMARY KEY,
+                        brand_id VARCHAR(128) NOT NULL,
+                        digest_date DATE NOT NULL,
+                        visit_count INTEGER NOT NULL DEFAULT 0,
+                        total_bill INTEGER NOT NULL DEFAULT 0,
+                        bonus_accrued INTEGER NOT NULL DEFAULT 0,
+                        redeem_count INTEGER NOT NULL DEFAULT 0,
+                        redeemed_rub INTEGER NOT NULL DEFAULT 0,
+                        new_guests INTEGER NOT NULL DEFAULT 0,
+                        pushed BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        UNIQUE (brand_id, digest_date)
+                    )
+                    """
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_lounge_daily_digests_brand "
+                    "ON lounge_daily_digests (brand_id, digest_date DESC)"
+                )
+        except Exception as _digest_mig_exc:
+            import logging as _lg
+            _lg.getLogger(__name__).warning(
+                "owner digest migration skipped: %s", _digest_mig_exc
+            )
+
     # MARK: open_tables / open_table_joins — PK1 "Открытый стол" (2026-07-10)
     # Wrapped in try/except — same race-with-another-worker rationale as
     # lounge_billing_subscriptions above (multiple gunicorn workers run
@@ -3419,6 +4087,7 @@ def signup(payload: SignupRequest, db: Session = Depends(get_db)):
                     rating_delta=0,
                     event_key=f"referral_install:{user.id}",
                 )
+                user.referred_by_user_id = referrer.id
                 # Юзер: «не пришёл push что по моей ссылке создали аккаунт».
                 # Шлём push реферреру синхронно — внутри try/except чтобы
                 # не блокировать signup при сбое APNs.
@@ -3430,7 +4099,7 @@ def signup(payload: SignupRequest, db: Session = Depends(get_db)):
                         db,
                         [referrer.id],
                         "🎉 У тебя новый реферал!",
-                        f"{invited_name} зарегистрировался по твоей ссылке. +200 угольков на баланс.",
+                        f"{invited_name} зарегистрировался по твоей ссылке.",
                         payload={"type": "referral", "new_user_id": user.id},
                     ))
                 except Exception as push_e:
@@ -3927,13 +4596,18 @@ def get_featured_lounges(
     grid_slots: list = []
 
     if slot_type in (None, "hero"):
-        hero_row = (
+        # Все активные hero-слоты показываем ПО ОЧЕРЕДИ (ротация каждые 10 мин),
+        # чтобы оплаченные hero (например garden_lounge_korolev и magma_voice)
+        # не перебивали друг друга по expires_at, а сменялись.
+        hero_rows = (
             base_q.filter(FeaturedSlot.slot_type == "hero")
-            .order_by(FeaturedSlot.expires_at.desc())
-            .first()
+            .order_by(FeaturedSlot.id.asc())
+            .all()
         )
-        if hero_row:
-            hero_slot = _to_out(hero_row)
+        if hero_rows:
+            _rotate_min = 10
+            _idx = int(now.timestamp() // (_rotate_min * 60)) % len(hero_rows)
+            hero_slot = _to_out(hero_rows[_idx])
 
     if slot_type in (None, "grid"):
         grid_rows = (
@@ -6278,6 +6952,71 @@ def get_my_referrals(
     }
 
 
+# MARK: #92 — apply a friend's referral code after signup.
+# ReferralView's share text tells the invitee «После установки введи мой
+# код в Профиле → Реферал» (enter the code in Profile → Referral after
+# installing), but until now the only place that ever read
+# `referrer_code` was POST /signup — there was no way to redeem it once
+# already registered. That funnel gap is the actual root cause of #92:
+# the /signup normalization fix (cea8e08) was correct, it just had no
+# caller for anyone who signs up before pasting a code.
+# Idempotency: users.referred_by_user_id is set once and never
+# overwritten, so a guest can't stack multiple referral bonuses.
+@app.post("/users/me/apply-referral")
+def apply_referral_code(
+    payload: ApplyReferralRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    current = get_required_user(user)
+
+    if current.referred_by_user_id:
+        raise HTTPException(400, "Реферальный код уже применён к этому аккаунту.")
+
+    normalized_code = normalize_referrer_code(payload.referrer_code)
+    if not normalized_code:
+        raise HTTPException(400, "Введи код пригласившего.")
+
+    referrer = (
+        db.query(User)
+        .filter(func.lower(User.username) == normalized_code.lower())
+        .first()
+    )
+    if not referrer:
+        raise HTTPException(404, "Не нашли пользователя с таким кодом.")
+    if referrer.id == current.id:
+        raise HTTPException(400, "Нельзя применить свой собственный код.")
+
+    emit_award(
+        user=current,
+        db=db,
+        event_type="referral_bonus",
+        title="Бонус за приглашение",
+        description=f"Применил код {referrer.username or referrer.email}",
+        points_delta=50,
+        rating_delta=0,
+        event_key=f"referral_install:{current.id}",
+    )
+    current.referred_by_user_id = referrer.id
+
+    try:
+        from app.push import send_push_fanout_async
+        import asyncio as _asyncio
+        invited_name = current.username or current.email or "новый юзер"
+        _asyncio.run(send_push_fanout_async(
+            db,
+        [referrer.id],
+        "🎉 У тебя новый реферал!",
+        f"{invited_name} применил твой код.",
+        payload={"type": "referral", "new_user_id": current.id},
+        ))
+    except Exception as push_e:
+        print(f"[referral] push failed for {referrer.id}: {push_e}")
+
+    db.commit()
+    return {"ok": True, "referrer_username": referrer.username, "bonus_earned": 50}
+
+
 @app.get("/users/me/mixes", response_model=List[MixOut])
 def list_my_mixes(
     status: Optional[str] = Query(None, description="Filter by status: 'public' | 'subscribers' | 'draft'"),
@@ -7794,7 +8533,6 @@ def wallet_mint(user: User = Depends(get_current_user), db: Session = Depends(ge
     return WalletMintOut(success=True, amount=ugolki, new_ugolki_balance=ugolki, new_hooka_balance=round(ugolki / 100.0, 2), tx_hash=None)
 
 
-
 @app.get("/shop/catalog", response_model=List[ShopCatalogItemOut])
 def shop_catalog():
     """Public prices for the iOS profile-shop renderer."""
@@ -7909,6 +8647,16 @@ def wallet_burn(amount: int = Query(..., gt=0), reason: str = Query(default="spe
 
 @app.post("/admin/users/{user_id}/set-rating")
 def admin_set_rating(user_id: int, rating: int = Query(...), admin: User = Depends(get_admin_user), db: Session = Depends(get_db)):
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(404, "User not found")
+    progress = ensure_user_progress(target, db)
+    progress.rating = rating
+    db.commit()
+    return {"user_id": user_id, "new_rating": rating, "level_title": level_title_for_rating(rating)}
+
+@app.post("/admin/users/{user_id}/set-points")
+def admin_set_points(user_id: int, points: int = Query(...), admin: User = Depends(get_admin_user), db: Session = Depends(get_db)):
     target = db.query(User).filter(User.id == user_id).first()
     if not target:
         raise HTTPException(404, "User not found")
@@ -13978,3 +14726,765 @@ def admin_web_analytics(
     }
     return templates.TemplateResponse(request, "analytics.html", ctx)
 
+
+# ===============================================================
+# iiko Cloud integration — Phase 1: Read-only pipes + raw event capture
+# (2026-06-02)
+# ===============================================================
+#
+# Goal of this phase:
+#   1. Validate apiLogin keys against iiko Cloud.
+#   2. Receive and STORE raw webhook events without any processing.
+#   3. Once real dine-in payload shapes are confirmed, implement
+#      map_iiko_order_to_checkin() and enable the mapping flag.
+#
+# NOT YET DONE (blocked on live apiLogin + public HTTPS URL):
+#   - Real order -> Ember check-in/loyalty mapping (map_iiko_order_to_checkin).
+#   - Idempotent order processing (dedup by iiko_order_id).
+#   - enabled=True for any integration (all off by default).
+#
+# BLOCKING live webhooks:
+#   - iiko apiLogin from the venue (IIKO_APILOGIN env or via admin endpoint).
+#   - Public HTTPS URL for this server (currently HTTP only — TODO SSL).
+#   - iikoWeb/iikoOffice configured to POST to:
+#     POST https://<host>/integrations/iiko/webhook?secret=<webhook_secret>
+# ===============================================================
+
+import secrets as _secrets
+import logging as _iiko_log
+
+_iiko_logger = _iiko_log.getLogger("iiko")
+
+
+def _make_webhook_url(brand_id: str, webhook_secret: str) -> str:
+    """Build the URL a lounge manager pastes into iikoWeb notification settings."""
+    base = os.getenv("PUBLIC_BASE_URL", "http://188.253.19.166:8000").rstrip("/")
+    return f"{base}/integrations/iiko/webhook?brand_id={brand_id}&secret={webhook_secret}"
+
+
+def map_iiko_order_to_checkin(event: IikoWebhookEvent, db: Session) -> None:
+    """
+    TODO: Map a closed dine-in iiko order to an Ember check-in / loyalty credit.
+
+    STUB — do not enable until real payload shapes are confirmed.
+
+    Required steps once payload structure is known:
+      1. Extract order id, table number, guest phone/card, total amount, closed_at.
+      2. Resolve Ember user by phone (User.phone) — create anonymous record if missing.
+      3. Idempotency: check IikoWebhookEvent.iiko_order_id not already processed.
+      4. Call existing Ember check-in logic: increment LoungeGuestLoyalty.visit_count,
+         update last_visit_at, award points via UserProgress.
+      5. Create LoungeBusinessEvent row (event_type='iiko_order_closed').
+      6. Mark event.processed = True and commit.
+
+    Payload fields to extract (fill in from real event data):
+      - eventType: "DeliveryOrderStatusChanged" | "TableOrderStatusChanged" | ...
+      - eventInfo.orderId (str UUID)
+      - eventInfo.status (e.g. "Closed")
+      - eventInfo.order.sum (float, total amount)
+      - eventInfo.order.customer.phone (str, E.164)
+      - eventInfo.order.closeTime (ISO datetime)
+    """
+    # Feature flag guard — never run until enabled=True on the integration
+    # AND this function has a real implementation.
+    _iiko_logger.debug(
+        "map_iiko_order_to_checkin: stub called for event id=%s type=%s — skipped",
+        event.id,
+        event.event_type,
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /integrations/iiko/webhook — receive raw events from iiko (no auth,
+# validated via ?secret= query param)
+# ---------------------------------------------------------------------------
+
+@app.post("/integrations/iiko/webhook", status_code=200)
+async def iiko_webhook(
+    request: Request,
+    brand_id: Optional[str] = Query(None, description="Lounge brand slug"),
+    secret: Optional[str] = Query(None, description="Webhook secret from IikoIntegration"),
+    db: Session = Depends(get_db),
+):
+    """
+    Receive raw webhook events from iiko Cloud.
+
+    Security: iiko does not sign payloads by default. We validate a shared
+    secret passed as a query param (?secret=...). The secret is generated on
+    integration creation and must be embedded in the webhook URL configured
+    in iikoWeb.
+
+    Phase 1 behaviour: store every event as-is, return 200 immediately.
+    Mapping (map_iiko_order_to_checkin) is a stub behind the enabled flag.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    # iiko can send a list of events OR a single dict
+    if isinstance(body, dict):
+        events_payload = [body]
+    elif isinstance(body, list):
+        events_payload = body
+    else:
+        events_payload = []
+
+    # Resolve integration by brand_id + secret
+    integration: Optional[IikoIntegration] = None
+    if brand_id and secret:
+        integration = (
+            db.query(IikoIntegration)
+            .filter(
+                IikoIntegration.brand_id == brand_id,
+                IikoIntegration.webhook_secret == secret,
+            )
+            .first()
+        )
+
+    if not integration and secret:
+        # Fallback: find by secret alone (brand_id may be omitted)
+        integration = (
+            db.query(IikoIntegration)
+            .filter(IikoIntegration.webhook_secret == secret)
+            .first()
+        )
+
+    if not integration:
+        _iiko_logger.warning(
+            "iiko webhook: unknown secret (brand_id=%s) — storing events anyway for debug",
+            brand_id,
+        )
+
+    resolved_brand_id = integration.brand_id if integration else brand_id
+
+    # Store each event as a raw row
+    for evt in events_payload:
+        if not isinstance(evt, dict):
+            continue
+
+        event_type = str(evt.get("eventType") or evt.get("event_type") or "unknown")
+
+        # Try to extract order id for dedup (actual field path TBD from live data)
+        order_id = (
+            evt.get("eventInfo", {}).get("orderId")
+            or evt.get("orderId")
+            or evt.get("id")
+        )
+
+        row = IikoWebhookEvent(
+            brand_id=resolved_brand_id,
+            event_type=event_type,
+            payload=evt,
+            iiko_order_id=str(order_id) if order_id else None,
+            received_at=datetime.utcnow(),
+            processed=False,
+        )
+        db.add(row)
+
+    try:
+        db.commit()
+    except Exception as _exc:
+        db.rollback()
+        _iiko_logger.error("iiko webhook: failed to store events: %s", _exc)
+
+    # Run mapping stub only when integration exists and enabled flag is True
+    if integration and integration.enabled and events_payload:
+        for evt in events_payload:
+            if not isinstance(evt, dict):
+                continue
+            # Load the freshly committed row to pass to the stub
+            order_id = (
+                evt.get("eventInfo", {}).get("orderId")
+                or evt.get("orderId")
+                or evt.get("id")
+            )
+            if order_id:
+                saved = (
+                    db.query(IikoWebhookEvent)
+                    .filter(IikoWebhookEvent.iiko_order_id == str(order_id))
+                    .order_by(IikoWebhookEvent.received_at.desc())
+                    .first()
+                )
+                if saved:
+                    map_iiko_order_to_checkin(saved, db)
+
+    return {"ok": True, "stored": len(events_payload)}
+
+
+# ---------------------------------------------------------------------------
+# POST /admin/iiko/integrations — create or update iiko integration
+# ---------------------------------------------------------------------------
+
+@app.post("/admin/iiko/integrations", response_model=IikoIntegrationOut)
+def admin_iiko_create_integration(
+    payload: IikoIntegrationIn,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Create or update an iiko integration for a lounge brand.
+
+    Generates a webhook_secret on first creation. On update, the secret is
+    preserved so existing iikoWeb configuration stays valid.
+
+    Returns the safe representation (api_login is NEVER included in response).
+    """
+    existing = (
+        db.query(IikoIntegration)
+        .filter(IikoIntegration.brand_id == payload.brand_id)
+        .first()
+    )
+
+    if existing:
+        # Update — preserve webhook_secret to avoid breaking iikoWeb config
+        existing.api_login = payload.api_login
+        existing.updated_at = datetime.utcnow()
+        db.commit()
+        db.refresh(existing)
+        integration = existing
+        _iiko_logger.info(
+            "iiko: integration updated for brand_id=%s by admin user_id=%s",
+            payload.brand_id,
+            admin.id,
+        )
+    else:
+        webhook_secret = _secrets.token_urlsafe(32)
+        integration = IikoIntegration(
+            brand_id=payload.brand_id,
+            api_login=payload.api_login,
+            webhook_secret=webhook_secret,
+            enabled=False,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+        )
+        db.add(integration)
+        db.commit()
+        db.refresh(integration)
+        _iiko_logger.info(
+            "iiko: integration created for brand_id=%s by admin user_id=%s",
+            payload.brand_id,
+            admin.id,
+        )
+
+    webhook_url = _make_webhook_url(integration.brand_id, integration.webhook_secret)
+
+    return IikoIntegrationOut(
+        id=integration.id,
+        brand_id=integration.brand_id,
+        organization_id=integration.organization_id,
+        enabled=integration.enabled,
+        webhook_url=webhook_url,
+        created_at=integration.created_at,
+        updated_at=integration.updated_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /admin/iiko/integrations/{brand_id}/test — validate apiLogin key
+# ---------------------------------------------------------------------------
+
+@app.post("/admin/iiko/integrations/{brand_id}/test", response_model=IikoTestOut)
+def admin_iiko_test_integration(
+    brand_id: str,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Test iiko Cloud connectivity for a lounge brand.
+
+    Fetches a Bearer token and lists organizations + terminal groups.
+    Use this to validate an apiLogin key as soon as the venue provides it.
+
+    On success, stores the first organization_id back into IikoIntegration
+    so it's available for future use.
+    """
+    integration = (
+        db.query(IikoIntegration)
+        .filter(IikoIntegration.brand_id == brand_id)
+        .first()
+    )
+    if not integration:
+        raise HTTPException(404, f"No iiko integration found for brand_id={brand_id}")
+
+    try:
+        token = iiko_get_access_token(integration.api_login)
+    except IikoApiError as exc:
+        raise HTTPException(502, f"iiko auth failed: {exc}") from exc
+
+    try:
+        organizations = iiko_get_organizations(token)
+    except IikoApiError as exc:
+        iiko_invalidate_token(integration.api_login)
+        raise HTTPException(502, f"iiko get_organizations failed: {exc}") from exc
+
+    terminal_groups: List[dict] = []
+    if organizations:
+        first_org_id = organizations[0].get("id")
+        if first_org_id:
+            try:
+                terminal_groups = iiko_get_terminal_groups(token, [first_org_id])
+            except IikoApiError as exc:
+                _iiko_logger.warning("iiko get_terminal_groups failed: %s", exc)
+            # Store org id for future reference
+            integration.organization_id = first_org_id
+            integration.updated_at = datetime.utcnow()
+            db.commit()
+
+    _iiko_logger.info(
+        "iiko: test OK for brand_id=%s — %d orgs, %d terminal groups",
+        brand_id,
+        len(organizations),
+        len(terminal_groups),
+    )
+
+    return IikoTestOut(
+        brand_id=brand_id,
+        organizations=organizations,
+        terminal_groups=terminal_groups,
+        token_ok=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /admin/iiko/events — list raw webhook events for debugging
+# ---------------------------------------------------------------------------
+
+@app.get("/admin/iiko/events", response_model=IikoWebhookEventsOut)
+def admin_iiko_events(
+    brand_id: Optional[str] = Query(None, description="Filter by lounge brand slug"),
+    event_type: Optional[str] = Query(None, description="Filter by iiko eventType"),
+    processed: Optional[bool] = Query(None, description="Filter by processed flag"),
+    limit: int = Query(50, ge=1, le=200, description="Max rows to return"),
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """
+    List raw iiko webhook events for debugging the order->Ember mapping.
+
+    Use this to inspect real payload shapes once iiko starts sending events.
+    Filter by brand_id and/or event_type to narrow down.
+    """
+    q = db.query(IikoWebhookEvent)
+
+    if brand_id:
+        q = q.filter(IikoWebhookEvent.brand_id == brand_id)
+    if event_type:
+        q = q.filter(IikoWebhookEvent.event_type == event_type)
+    if processed is not None:
+        q = q.filter(IikoWebhookEvent.processed == processed)
+
+    total = q.count()
+    rows = (
+        q.order_by(IikoWebhookEvent.received_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return IikoWebhookEventsOut(
+        items=[
+            IikoWebhookEventOut(
+                id=r.id,
+                brand_id=r.brand_id,
+                event_type=r.event_type,
+                payload=r.payload if isinstance(r.payload, dict) else {},
+                iiko_order_id=r.iiko_order_id,
+                received_at=r.received_at,
+                processed=r.processed,
+            )
+            for r in rows
+        ],
+        total=total,
+    )
+
+
+# ---------------------------------------------------------------------------
+# MARK: Owner daily digest — ручной запуск/бэкфилл (2026-06-13)
+# ---------------------------------------------------------------------------
+
+@app.post("/admin/digest/run", tags=["admin"])
+def admin_run_owner_digest(
+    date_str: Optional[str] = Query(None, alias="date", description="YYYY-MM-DD; по умолчанию — вчера по МСК"),
+    brand_id: Optional[str] = Query(None, description="Один бренд; по умолчанию — все с owner-аккаунтом"),
+    send: bool = Query(False, description="true — реально отправить пуши владельцам"),
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """Посчитать (и опционально разослать) дайджест за дату — для теста и бэкфилла."""
+    from datetime import date as _date
+
+    parsed = None
+    if date_str:
+        try:
+            parsed = _date.fromisoformat(date_str)
+        except ValueError:
+            raise HTTPException(400, "date must be YYYY-MM-DD")
+
+    results = _send_owner_daily_digest(
+        db,
+        target_date=parsed,
+        brand_filter=brand_id,
+        do_push=send,
+        bypass_claim=True,
+    )
+    return {"status": "ok", "count": len(results), "results": results}
+
+
+# ===========================================================================
+# MARK: Content Factory — /admin/content/* (2026-06-20)
+# JSON API, авторизация: Depends(get_admin_user)
+# ===========================================================================
+
+def _row_to_content_draft_out(row) -> ContentDraftOut:
+    """Конвертирует строку из raw SQL в ContentDraftOut."""
+    hashtags = row[7]
+    if isinstance(hashtags, str):
+        try:
+            hashtags = json.loads(hashtags)
+        except Exception:
+            hashtags = []
+    if not isinstance(hashtags, list):
+        hashtags = []
+    return ContentDraftOut(
+        id=row[0],
+        batch_id=row[1],
+        brand_id=row[2],
+        channel=row[3],
+        platform=row[4],
+        headline=row[5],
+        caption=row[6],
+        hashtags=hashtags,
+        image_prompt=row[8],
+        best_time=row[9],
+        cta=row[10],
+        status=row[11],
+        compliance_note=row[12],
+        created_at=row[13],
+        posted_at=row[14],
+    )
+
+
+def _content_generation_recent(db, window_sec: int = 120) -> bool:
+    """True, если пакет генерировался недавно (< window_sec сек) — защита от
+    дублей при двойном клике / повторном запросе пока генерация ещё идёт."""
+    try:
+        recent = db.execute(sa_text("SELECT max(created_at) FROM content_drafts")).scalar()
+    except Exception:
+        return False
+    if recent is None:
+        return False
+    try:
+        ref = datetime.now(timezone.utc) if getattr(recent, "tzinfo", None) else datetime.utcnow()
+        return (ref - recent).total_seconds() < window_sec
+    except Exception:
+        return False
+
+
+@app.post("/admin/content/generate", response_model=ContentGenerateOut, tags=["admin"])
+def admin_content_generate(
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """Запускает генерацию пакета черновиков в фоновом потоке. Возвращает сразу."""
+    import threading
+    if _content_generation_recent(db):
+        return ContentGenerateOut(status="already_running", batch_id="recent")
+    batch_id = "auto-" + datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+
+    def _bg():
+        import logging as _lg
+        _bg_log = _lg.getLogger(__name__)
+        session = SessionLocal()
+        try:
+            from app.services.content_factory import generate_batch as _gen_batch
+            count = _gen_batch(session, batch_id)
+            _bg_log.info("admin_content_generate: batch %s done, %d drafts", batch_id, count)
+        except Exception as exc:
+            _bg_log.exception("admin_content_generate background thread failed: %s", exc)
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_bg, daemon=True)
+    t.start()
+    return ContentGenerateOut(status="started", batch_id=batch_id)
+
+
+@app.get("/admin/content/drafts", response_model=ContentDraftsOut, tags=["admin"])
+def admin_content_drafts(
+    status: Optional[str] = Query(None, description="draft|approved|rejected|posted"),
+    batch_id: Optional[str] = Query(None),
+    limit: int = Query(50, le=200),
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """Список черновиков с фильтрацией (новые сверху)."""
+    where_parts = []
+    params: dict = {}
+    if status:
+        where_parts.append("status = :status")
+        params["status"] = status
+    if batch_id:
+        where_parts.append("batch_id = :batch_id")
+        params["batch_id"] = batch_id
+    where_clause = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+
+    params["limit"] = limit
+    rows = db.execute(
+        sa_text(
+            f"""
+            SELECT id, batch_id, brand_id, channel, platform, headline, caption,
+                   hashtags, image_prompt, best_time, cta, status, compliance_note,
+                   created_at, posted_at
+            FROM content_drafts
+            {where_clause}
+            ORDER BY created_at DESC
+            LIMIT :limit
+            """
+        ),
+        params,
+    ).fetchall()
+
+    count_params = {k: v for k, v in params.items() if k != "limit"}
+    total = db.execute(
+        sa_text(f"SELECT COUNT(*) FROM content_drafts {where_clause}"),
+        count_params,
+    ).scalar() or 0
+
+    return ContentDraftsOut(
+        items=[_row_to_content_draft_out(r) for r in rows],
+        total=int(total),
+    )
+
+
+@app.post("/admin/content/drafts/{draft_id}/review", response_model=ContentDraftOut, tags=["admin"])
+def admin_content_review(
+    draft_id: int,
+    body: ContentReviewIn,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """Одобрить или отклонить черновик. Возвращает обновлённый объект."""
+    row = db.execute(
+        sa_text("SELECT id FROM content_drafts WHERE id = :id"),
+        {"id": draft_id},
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, f"Draft {draft_id} not found")
+
+    new_status = "approved" if body.action == "approve" else "rejected"
+    db.execute(
+        sa_text("UPDATE content_drafts SET status = :status WHERE id = :id"),
+        {"status": new_status, "id": draft_id},
+    )
+    db.commit()
+
+    updated = db.execute(
+        sa_text(
+            """
+            SELECT id, batch_id, brand_id, channel, platform, headline, caption,
+                   hashtags, image_prompt, best_time, cta, status, compliance_note,
+                   created_at, posted_at
+            FROM content_drafts WHERE id = :id
+            """
+        ),
+        {"id": draft_id},
+    ).fetchone()
+    return _row_to_content_draft_out(updated)
+
+
+@app.post("/admin/content/drafts/{draft_id}/post", tags=["admin"])
+def admin_content_post(
+    draft_id: int,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    """Публикует одобренный черновик Ember-канала в Telegram (@ember_beta)."""
+    from app.services.content_factory import post_draft_to_channel as _post_draft
+    try:
+        result = _post_draft(db, draft_id)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc))
+    return result
+
+
+# ===========================================================================
+# MARK: Content Factory — /admin-web/content  (Web CRM)
+# Авторизация: _require_admin_web (cookie-сессия)
+# ===========================================================================
+
+@app.get("/admin-web/content", response_class=HTMLResponse, tags=["admin-web"])
+def admin_web_content(
+    request: Request,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    batch_id_filter: Optional[str] = Query(None, alias="batch_id"),
+    flash_ok: Optional[str] = Query(None),
+    flash_err: Optional[str] = Query(None),
+    admin: User = Depends(_require_admin_web),
+    db: Session = Depends(get_db),
+):
+    where_parts = []
+    params: dict = {}
+    if status_filter:
+        where_parts.append("status = :status")
+        params["status"] = status_filter
+    if batch_id_filter:
+        where_parts.append("batch_id = :batch_id")
+        params["batch_id"] = batch_id_filter
+    where_clause = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+    params["limit"] = 100
+
+    try:
+        rows = db.execute(
+            sa_text(
+                f"""
+                SELECT id, batch_id, brand_id, channel, platform, headline, caption,
+                       hashtags, image_prompt, best_time, cta, status, compliance_note,
+                       created_at, posted_at
+                FROM content_drafts
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT :limit
+                """
+            ),
+            params,
+        ).fetchall()
+
+        drafts = []
+        for r in rows:
+            hashtags = r[7]
+            if isinstance(hashtags, str):
+                try:
+                    hashtags = json.loads(hashtags)
+                except Exception:
+                    hashtags = []
+            if not isinstance(hashtags, list):
+                hashtags = []
+            drafts.append({
+                "id": r[0],
+                "batch_id": r[1],
+                "brand_id": r[2] or "Ember",
+                "channel": r[3] or "—",
+                "platform": r[4] or "—",
+                "headline": r[5] or "—",
+                "caption": r[6] or "",
+                "hashtags": " ".join(f"#{h}" for h in hashtags),
+                "image_prompt": r[8] or "",
+                "best_time": r[9] or "—",
+                "cta": r[10] or "",
+                "status": r[11],
+                "compliance_note": r[12] or "",
+                "created_at": _fmt_dt(r[13]),
+            })
+    except Exception:
+        drafts = []
+
+    return templates.TemplateResponse(
+        request,
+        "content.html",
+        {
+            "admin_email": admin.email,
+            "active_nav": "content",
+            "drafts": drafts,
+            "status_filter": status_filter or "",
+            "batch_id_filter": batch_id_filter or "",
+            "flash_ok": flash_ok,
+            "flash_err": flash_err,
+        },
+    )
+
+
+@app.post("/admin-web/content/generate-trigger", response_class=HTMLResponse, tags=["admin-web"])
+def admin_web_content_generate_trigger(
+    admin: User = Depends(_require_admin_web),
+    db: Session = Depends(get_db),
+):
+    """HTMX-кнопка: запускает фоновую генерацию, возвращает HTML-фрагмент со статусом."""
+    import threading
+    if _content_generation_recent(db):
+        return HTMLResponse(
+            '<span style="color:#e0a030; font-size:12px;">'
+            'Генерация уже идёт — обновите страницу через пару минуты</span>'
+        )
+    batch_id = "auto-" + datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+
+    def _bg():
+        import logging as _lg
+        _bg_log = _lg.getLogger(__name__)
+        session = SessionLocal()
+        try:
+            from app.services.content_factory import generate_batch as _gen_batch
+            count = _gen_batch(session, batch_id)
+            _bg_log.info("web content generate: batch %s done, %d drafts", batch_id, count)
+        except Exception as exc:
+            _bg_log.exception("web content generate background failed: %s", exc)
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_bg, daemon=True)
+    t.start()
+    return HTMLResponse(
+        f'<span style="color:var(--accent); font-size:12px;">'
+        f'Запущено (batch: {batch_id}) — обновите страницу через 2 минуты</span>'
+    )
+
+
+@app.post("/admin-web/content/{draft_id}/review", tags=["admin-web"])
+def admin_web_content_review(
+    draft_id: int,
+    action: str = Form(...),
+    request: Request = None,
+    admin: User = Depends(_require_admin_web),
+    db: Session = Depends(get_db),
+):
+    """Approve / reject через form POST (HTMX или обычный submit)."""
+    if action not in ("approve", "reject"):
+        raise HTTPException(400, "action must be approve or reject")
+
+    row = db.execute(
+        sa_text("SELECT id FROM content_drafts WHERE id = :id"),
+        {"id": draft_id},
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Draft not found")
+
+    new_status = "approved" if action == "approve" else "rejected"
+    db.execute(
+        sa_text("UPDATE content_drafts SET status = :status WHERE id = :id"),
+        {"status": new_status, "id": draft_id},
+    )
+    db.commit()
+
+    # HTMX partial: вернуть только обновлённый badge, чтобы не перезагружать страницу
+    badge_class = "badge-green" if new_status == "approved" else "badge-red"
+    label = "approved" if new_status == "approved" else "rejected"
+    return HTMLResponse(
+        f'<span class="badge {badge_class}">{label}</span>'
+    )
+
+
+@app.post("/admin-web/content/{draft_id}/post", response_class=HTMLResponse, tags=["admin-web"])
+def admin_web_content_post(
+    draft_id: int,
+    admin: User = Depends(_require_admin_web),
+    db: Session = Depends(get_db),
+):
+    """
+    Публикует одобренный черновик Ember-канала в Telegram.
+    HTMX partial: возвращает badge статуса — синий 'posted' при успехе,
+    красный с текстом ошибки при неудаче. Никогда не возвращает 500.
+    """
+    from app.services.content_factory import post_draft_to_channel as _post_draft
+    try:
+        _post_draft(db, draft_id)
+        return HTMLResponse('<span class="badge badge-blue">posted</span>')
+    except ValueError as exc:
+        err_text = str(exc).replace("<", "&lt;").replace(">", "&gt;")
+        return HTMLResponse(
+            f'<span class="badge badge-red" title="{err_text}">ошибка: {err_text[:60]}</span>'
+        )

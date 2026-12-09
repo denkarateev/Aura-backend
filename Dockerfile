@@ -12,9 +12,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
 COPY app ./app
 COPY main.py .
 COPY seed_demo_content.py .
+COPY seed_tobacco_brands_2026_05_25.py .
+COPY seed_tobacco_brands_2026_05_25.json .
+COPY seed_mix_templates_2026_05_25.py .
 COPY README.md .
 
 EXPOSE 8000
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
-

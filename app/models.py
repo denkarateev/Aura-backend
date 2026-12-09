@@ -58,6 +58,11 @@ class User(Base):
     # CRM privacy — allow lounge owners to see guest's tobacco flavor preferences.
     # Default TRUE for backward compat. Added via startup ALTER TABLE.
     share_flavors = Column(Boolean, default=True, nullable=False, server_default="true")
+    # #92: which user's referral code this account was created/redeemed
+    # with. Set once (at signup or via POST /users/me/apply-referral) and
+    # never overwritten — doubles as the idempotency guard so a guest can't
+    # redeem more than one referral bonus. Nullable — most users have none.
+    referred_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     mixes = relationship("Mix", back_populates="author")
     favorites = relationship("Favorite", back_populates="user")
@@ -1071,6 +1076,60 @@ class LoungePushLog(Base):
     brand_id = Column(String(128), nullable=False, index=True)
     sent_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     sent_count = Column(Integer, nullable=False, default=0, server_default="0")
+
+
+# MARK: - iiko Cloud integration (2026-06-02)
+
+class IikoIntegration(Base):
+    """
+    One row per lounge brand that connects to iiko Cloud.
+
+    api_login  — secret issued by iiko (NEVER log or return in API responses).
+    organization_id — iiko organization UUID, filled after first successful
+                      /admin/iiko/integrations/{brand_id}/test call.
+    webhook_secret — random token generated on creation; validated on every
+                     incoming webhook via ?secret=... query param.
+    enabled    — feature flag: when False the order->Ember mapping stub is
+                 skipped even if webhooks arrive.
+    """
+    __tablename__ = "iiko_integrations"
+
+    id = Column(Integer, primary_key=True)
+    brand_id = Column(String(128), nullable=False, unique=True, index=True)
+    api_login = Column(String(256), nullable=False)          # secret — never log
+    organization_id = Column(String(128), nullable=True)     # iiko org UUID, filled on test
+    webhook_secret = Column(String(64), nullable=False)      # random, generated on creation
+    enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class IikoWebhookEvent(Base):
+    """
+    Raw iiko webhook event stored as-is for later mapping analysis.
+
+    Phase 1: capture everything, process nothing.
+    Phase 2: once real dine-in payload shapes are known, implement
+             map_iiko_order_to_checkin() and set processed=True there.
+
+    brand_id   — nullable: resolved from webhook_secret lookup; null if
+                 the secret matched no known integration (should not happen
+                 but we still store the event for debugging).
+    event_type — iiko eventType string (e.g. "DeliveryOrderStatusChanged").
+    payload    — full JSON body of the event item.
+    iiko_order_id — extracted from payload for dedup; nullable until
+                    mapping is implemented.
+    processed  — False until map_iiko_order_to_checkin() runs successfully.
+    """
+    __tablename__ = "iiko_webhook_events"
+
+    id = Column(Integer, primary_key=True)
+    brand_id = Column(String(128), nullable=True, index=True)
+    event_type = Column(String(128), nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    iiko_order_id = Column(String(128), nullable=True, index=True)   # for dedup
+    received_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    processed = Column(Boolean, nullable=False, default=False, server_default="false")
 
 
 # MARK: - Open Table / "Открытый стол" (PK1, 2026-07-10)

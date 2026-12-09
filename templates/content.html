@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% block title %}SMM-черновики — Ember Admin{% endblock %}
+{% block breadcrumb %}<span class="current">SMM-черновики</span>{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div class="page-header-left">
+    <div class="page-h1">SMM-черновики</div>
+    <div class="page-h1-sub">Контент-завод Ember — ревью перед публикацией</div>
+  </div>
+  <div class="page-header-actions">
+    <button type="button" class="btn btn-primary btn-sm"
+            hx-post="/admin-web/content/generate-trigger"
+            hx-target="#generate-status"
+            hx-swap="innerHTML"
+            hx-disabled-elt="this">
+      &#9654; Генерировать пакет
+    </button>
+    <span id="generate-status" class="htmx-indicator" style="font-size:12px; color:var(--muted); margin-left:8px;"></span>
+  </div>
+</div>
+
+<!-- Filter chips -->
+<div class="filter-chips">
+  <a class="chip {% if not status_filter %}active{% endif %}" href="/admin-web/content">Все</a>
+  <a class="chip {% if status_filter == 'draft' %}active{% endif %}" href="/admin-web/content?status=draft">
+    <span class="chip-dot" style="background:var(--muted);"></span> Черновики
+  </a>
+  <a class="chip {% if status_filter == 'approved' %}active{% endif %}" href="/admin-web/content?status=approved">
+    <span class="chip-dot" style="background:var(--accent);"></span> Одобренные
+  </a>
+  <a class="chip {% if status_filter == 'rejected' %}active{% endif %}" href="/admin-web/content?status=rejected">
+    <span class="chip-dot" style="background:var(--red);"></span> Отклонённые
+  </a>
+  <a class="chip {% if status_filter == 'posted' %}active{% endif %}" href="/admin-web/content?status=posted">
+    <span class="chip-dot" style="background:var(--blue);"></span> Опубликованные
+  </a>
+</div>
+
+{% if not drafts %}
+<div class="table-wrap">
+  <div class="empty">
+    <div class="empty-icon">&#9998;</div>
+    <div class="empty-title">Черновиков пока нет</div>
+    <div class="empty-sub">Нажмите «Генерировать пакет» — LLM создаст ~13 постов для Ember-канала и партнёров.<br>Генерация занимает 1–3 минуты; обновите страницу через 2 минуты.</div>
+  </div>
+</div>
+{% else %}
+<div class="table-header" style="margin-bottom:12px;">
+  <div class="table-header-left">
+    <span class="table-title">Черновики</span>
+    <span class="table-subtitle">{{ drafts | length }} записей (100 последних)</span>
+  </div>
+</div>
+
+<style>
+  .cc-grid { display:flex; flex-direction:column; gap:14px; max-width:760px; }
+  .cc { background:var(--card,#15181c); border:1px solid var(--border,#262b31); border-radius:14px; padding:16px 18px; }
+  .cc-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+  .cc-id { color:var(--muted-dim,#5a626b); font-size:11px; font-weight:700; }
+  .cc-target { font-size:12px; font-weight:600; color:var(--text,#e6e9ec); }
+  .cc-channel { font-size:11px; color:var(--muted,#8a929b); }
+  .cc-spacer { flex:1; }
+  .cc-headline { font-size:15px; font-weight:700; line-height:1.35; margin:2px 0 8px; color:var(--text,#f0f2f4); }
+  .cc-caption { font-size:13.5px; line-height:1.6; white-space:pre-wrap; word-break:break-word; color:var(--text,#d8dde2); }
+  .cc-tags { font-size:12px; color:var(--blue,#5b9bff); margin-top:8px; word-break:break-word; }
+  .cc-meta { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; margin-top:10px; color:var(--muted,#8a929b); }
+  .cc-meta b { color:var(--accent,#C4F449); font-weight:600; }
+  .cc-extra { margin-top:10px; border-top:1px solid var(--border,#262b31); padding-top:8px; }
+  .cc-extra summary { cursor:pointer; font-size:12px; color:var(--muted,#8a929b); user-select:none; }
+  .cc-extra .lbl { font-size:11px; font-weight:700; color:var(--muted-dim,#6b727a); text-transform:uppercase; margin-top:8px; }
+  .cc-extra .val { font-size:12px; line-height:1.5; color:var(--muted,#9aa2ab); white-space:pre-wrap; word-break:break-word; }
+  .cc-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+  .cc-copyhint { font-size:11px; color:var(--muted,#8a929b); }
+</style>
+
+<div class="cc-grid">
+  {% for d in drafts %}
+  <div class="cc" id="draft-row-{{ d.id }}">
+    <div class="cc-top">
+      <span class="cc-id">#{{ d.id }}</span>
+      {% if d.platform == 'telegram' %}<span class="badge badge-blue">tg</span>
+      {% elif d.platform == 'instagram' %}<span class="badge badge-purple">ig</span>
+      {% elif d.platform == 'reels' %}<span class="badge badge-warm">reels</span>
+      {% else %}<span class="badge badge-gray">{{ d.platform }}</span>{% endif %}
+      <span class="cc-target">{{ d.brand_id if d.brand_id else 'Ember-канал' }}</span>
+      <span class="cc-channel">{{ d.channel }}</span>
+      <span class="cc-spacer"></span>
+      <span id="status-{{ d.id }}">
+        {% if d.status == 'approved' %}<span class="badge badge-green">approved</span>
+        {% elif d.status == 'rejected' %}<span class="badge badge-red">rejected</span>
+        {% elif d.status == 'posted' %}<span class="badge badge-blue">posted</span>
+        {% else %}<span class="badge badge-gray">draft</span>{% endif %}
+      </span>
+    </div>
+
+    {% if d.headline %}<div class="cc-headline">{{ d.headline }}</div>{% endif %}
+    <div class="cc-caption">{{ d.caption }}</div>
+    {% if d.hashtags %}<div class="cc-tags">{{ d.hashtags }}</div>{% endif %}
+
+    <div class="cc-meta">
+      {% if d.best_time %}<span>🕐 <b>{{ d.best_time }}</b></span>{% endif %}
+      {% if d.cta %}<span>CTA: {{ d.cta }}</span>{% endif %}
+      <span style="color:var(--muted-dim,#6b727a);">{{ d.created_at }}</span>
+    </div>
+
+    <details class="cc-extra">
+      <summary>🎨 Картинка и комплаенс</summary>
+      {% if d.image_prompt %}<div class="lbl">Image prompt (для Kie.ai)</div><div class="val">{{ d.image_prompt }}</div>{% endif %}
+      {% if d.compliance_note %}<div class="lbl">Compliance</div><div class="val">{{ d.compliance_note }}</div>{% endif %}
+    </details>
+
+    <div class="cc-actions">
+      <button class="btn btn-sm"
+              style="background:var(--accent-dim); color:var(--accent); border:1px solid var(--accent-bdr);"
+              hx-post="/admin-web/content/{{ d.id }}/review" hx-vals='{"action": "approve"}'
+              hx-target="#status-{{ d.id }}" hx-swap="innerHTML">&#10003; Одобрить</button>
+      <button class="btn btn-danger btn-sm"
+              hx-post="/admin-web/content/{{ d.id }}/review" hx-vals='{"action": "reject"}'
+              hx-target="#status-{{ d.id }}" hx-swap="innerHTML">&#10007; Отклонить</button>
+      {% if d.status == 'approved' and not d.brand_id %}
+      <button class="btn btn-sm"
+              style="background:var(--blue-dim,#1e3a5f); color:var(--blue,#5b9bff); border:1px solid var(--blue-bdr,#2c5a8f);"
+              hx-post="/admin-web/content/{{ d.id }}/post"
+              hx-target="#status-{{ d.id }}" hx-swap="innerHTML"
+              hx-confirm="Опубликовать черновик #{{ d.id }} в @ember_beta?">&#128227; Опубликовать</button>
+      {% elif d.status == 'approved' and d.brand_id %}
+      <span class="cc-copyhint">↑ скопируйте текст в канал заведения вручную</span>
+      {% endif %}
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% endblock %}

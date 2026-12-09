@@ -6,6 +6,14 @@ from urllib import error, request
 
 BASE_URL = os.getenv("API_BASE_URL", "http://188.253.19.166:8000").rstrip("/")
 PASSWORD = os.getenv("SEED_DEMO_PASSWORD", "SeedPass123!")
+DEMO_MIX_LIMIT_PER_USER = 2
+DEMO_VIEWER_ACCOUNT = {
+    "email": "test.dorf@hooka3.app",
+    "username": "test_dorf",
+    # This account is also used for manual local-app login, so it has its own
+    # explicit credential instead of the seed-author default.
+    "password": "Test2026!",
+}
 
 
 class APIError(Exception):
@@ -45,7 +53,7 @@ USERS = [
     {"email": "graphite.seam.seed@example.com", "username": "graphiteseam"},
     {"email": "dessert.room.seed@example.com", "username": "dessertroom"},
     {"email": "musthave.originals.seed@example.com", "username": "MUSTHAVE"},
-    {"email": "nikita.smokytrip.seed@example.com", "username": "Никита SmokyTrip"},
+    {"email": "nikita.smokytrip.seed@example.com", "username": "nikita_smokytrip"},
 ]
 
 
@@ -319,7 +327,7 @@ MIXES_BY_USER = {
             ],
         },
     ],
-    "Никита SmokyTrip": [
+    "nikita_smokytrip": [
         {
             "name": "Ruby Fizz",
             "mood": "Ягодное",
@@ -441,7 +449,8 @@ FAVORITES_PLAN = [
 
 
 def ensure_user(account: dict):
-    login_payload = {"email": account["email"], "password": PASSWORD}
+    password = account.get("password", PASSWORD)
+    login_payload = {"email": account["email"], "password": password}
     try:
         result = api_request("POST", "/login", login_payload)
         return {"created": False, **result}
@@ -451,25 +460,31 @@ def ensure_user(account: dict):
 
     signup_payload = {
         "email": account["email"],
-        "password": PASSWORD,
+        "password": password,
         "username": account["username"],
+        "accepted_terms": True,
     }
     result = api_request("POST", "/signup", signup_payload)
     return {"created": True, **result}
-
-
-def get_me(token: str):
-    return api_request("GET", "/me", token=token)
 
 
 def get_mixes():
     return api_request("GET", "/mixes")
 
 
-def ensure_mix(token: str, mix_payload: dict, existing_names: set[str]):
+def get_me(token: str):
+    return api_request("GET", "/me", token=token)
+
+
+def ensure_mix(token: str, mix_payload: dict, existing_names: set[str], username: str):
     if mix_payload["name"] in existing_names:
         return False
-    api_request("POST", "/mixes", mix_payload, token=token)
+    try:
+        api_request("POST", "/mixes", mix_payload, token=token)
+    except APIError as exc:
+        raise RuntimeError(
+            f"Не удалось добавить микс {mix_payload['name']!r} автора {username!r}: {exc}"
+        ) from exc
     existing_names.add(mix_payload["name"])
     return True
 
@@ -492,12 +507,21 @@ def ensure_favorite(token: str, mix_id: int):
     return True
 
 
+def ensure_follow(token: str, user_id: int, followed_user_ids: set[int]):
+    if user_id in followed_user_ids:
+        return False
+    api_request("POST", f"/users/{user_id}/follow", token=token)
+    followed_user_ids.add(user_id)
+    return True
+
+
 def main():
     users_by_username = {}
     created_users = 0
     created_mixes = 0
     created_comments = 0
     created_favorites = 0
+    created_follows = 0
 
     for account in USERS:
         auth = ensure_user(account)
@@ -510,12 +534,25 @@ def main():
         if auth["created"]:
             created_users += 1
 
+    viewer_auth = ensure_user(DEMO_VIEWER_ACCOUNT)
+    viewer = {
+        "token": viewer_auth["token"],
+        "user_id": viewer_auth["user_id"],
+    }
+    if viewer_auth["created"]:
+        created_users += 1
+
+    existing_mix_names_by_author: dict[int, set[str]] = {}
+    for mix in get_mixes():
+        existing_mix_names_by_author.setdefault(mix["author_id"], set()).add(mix["name"])
+
     for username, specs in MIXES_BY_USER.items():
         user = users_by_username[username]
-        me = get_me(user["token"])
-        existing_names = {item["name"] for item in me["mixes"]}
+        existing_names = existing_mix_names_by_author.setdefault(user["user_id"], set())
         for mix_payload in specs:
-            if ensure_mix(user["token"], mix_payload, existing_names):
+            if len(existing_names) >= DEMO_MIX_LIMIT_PER_USER:
+                break
+            if ensure_mix(user["token"], mix_payload, existing_names, username):
                 created_mixes += 1
 
     all_mixes = get_mixes()
@@ -537,6 +574,14 @@ def main():
         if ensure_favorite(user["token"], mix_id_by_name[mix_name]):
             created_favorites += 1
 
+    viewer_profile = get_me(viewer["token"])
+    followed_user_ids = {item["id"] for item in viewer_profile["following_users"]}
+    for author in users_by_username.values():
+        if author["user_id"] == viewer["user_id"]:
+            continue
+        if ensure_follow(viewer["token"], author["user_id"], followed_user_ids):
+            created_follows += 1
+
     final_mixes = get_mixes()
     summary = {
         "base_url": BASE_URL,
@@ -546,6 +591,7 @@ def main():
         "mixes_created_now": created_mixes,
         "comments_created_now": created_comments,
         "favorites_created_now": created_favorites,
+        "follows_created_now": created_follows,
         "top_5_latest": [item["name"] for item in final_mixes[:5]],
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))

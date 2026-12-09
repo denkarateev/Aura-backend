@@ -208,6 +208,15 @@ class SignupRequest(BaseModel):
     accepted_terms: bool = False  # 152-FZ / App Store: user must accept ToU + Privacy Policy
 
 
+class ApplyReferralRequest(BaseModel):
+    # #92: lets an already-registered user redeem a friend's referral code
+    # after signup — the ReferralView share text tells them to do this
+    # ("После установки введи мой код в Профиле → Реферал"), but until now
+    # no such endpoint existed, so the code was never applied for anyone
+    # who signed up before pasting it.
+    referrer_code: str
+
+
 class LoginRequest(BaseModel):
     # Принимаем email ИЛИ username — backend (main.py:login) сам ищет
     # юзера по обоим полям. EmailStr убран ради username-логина для
@@ -1662,6 +1671,96 @@ class MasterPayoutListOut(BaseModel):
 class SbpBankOut(BaseModel):
     bank_id: str
     name: str
+
+
+# ---------------------------------------------------------------------------
+# iiko Cloud integration — Phase 1 (2026-06-02)
+# ---------------------------------------------------------------------------
+
+class IikoIntegrationIn(BaseModel):
+    """Create or update an iiko integration for a lounge brand."""
+    brand_id: str
+    api_login: str                    # secret — validate, then store; never return
+
+
+class IikoIntegrationOut(BaseModel):
+    """Safe representation — api_login is NEVER included."""
+    id: int
+    brand_id: str
+    organization_id: Optional[str] = None
+    enabled: bool
+    webhook_url: str                  # URL to paste into iikoWeb webhook settings
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class IikoTestOut(BaseModel):
+    """Result of a connectivity test against iiko Cloud."""
+    brand_id: str
+    organizations: List[dict]         # raw list from iiko — names + IDs
+    terminal_groups: List[dict]       # terminal groups for first org
+    token_ok: bool
+
+
+class IikoWebhookEventOut(BaseModel):
+    """Admin-visible raw webhook event row."""
+    id: int
+    brand_id: Optional[str] = None
+    event_type: str
+    payload: dict
+    iiko_order_id: Optional[str] = None
+    received_at: datetime
+    processed: bool
+
+    class Config:
+        from_attributes = True
+
+
+class IikoWebhookEventsOut(BaseModel):
+    items: List[IikoWebhookEventOut]
+    total: int
+
+
+# ---------------------------------------------------------------------------
+# Content Factory — SMM-черновики (2026-06-20)
+# ---------------------------------------------------------------------------
+
+class ContentGenerateOut(BaseModel):
+    status: str
+    batch_id: str
+
+
+class ContentDraftOut(BaseModel):
+    id: int
+    batch_id: str
+    brand_id: Optional[str] = None
+    channel: Optional[str] = None
+    platform: Optional[str] = None
+    headline: Optional[str] = None
+    caption: Optional[str] = None
+    hashtags: List[str] = []
+    image_prompt: Optional[str] = None
+    best_time: Optional[str] = None
+    cta: Optional[str] = None
+    status: str
+    compliance_note: Optional[str] = None
+    created_at: Optional[datetime] = None
+    posted_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class ContentDraftsOut(BaseModel):
+    items: List[ContentDraftOut]
+    total: int
+
+
+class ContentReviewIn(BaseModel):
+    action: Literal["approve", "reject"]
 
 
 # ---------------------------------------------------------------------------

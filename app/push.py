@@ -49,11 +49,9 @@ APNS_TEAM_ID = os.environ.get("APNS_TEAM_ID", "")
 APNS_BUNDLE_ID = os.environ.get("APNS_BUNDLE_ID", "")
 APNS_PRODUCTION = os.environ.get("APNS_PRODUCTION", "false").lower() in ("1", "true", "yes")
 
-APNS_HOST = (
-    "https://api.push.apple.com"
-    if APNS_PRODUCTION
-    else "https://api.sandbox.push.apple.com"
-)
+_APNS_PROD_HOST = "https://api.push.apple.com"
+_APNS_SANDBOX_HOST = "https://api.sandbox.push.apple.com"
+APNS_HOST = _APNS_PROD_HOST if APNS_PRODUCTION else _APNS_SANDBOX_HOST
 
 _jwt_cache: dict = {"token": None, "issued_at": 0}
 
@@ -61,12 +59,25 @@ _jwt_cache: dict = {"token": None, "issued_at": 0}
 # Persistent async HTTP/2 client — reused across all push calls in process.
 # ---------------------------------------------------------------------------
 _client: Optional[httpx.AsyncClient] = None
+_client_loop = None  # event loop, на котором создан _client
 
 
 def _get_client() -> httpx.AsyncClient:
-    global _client
-    if _client is None or _client.is_closed:
+    """Возвращает httpx-клиент, ПРИВЯЗАННЫЙ к текущему event loop.
+
+    Глобальный кэш переиспользуется внутри одного loop (fan-out эффективен),
+    но пересоздаётся, если loop сменился — иначе после повторного asyncio.run()
+    (sync-обёртки send_push / send_push_to_user в цикле, напр. дайджест владельцу)
+    клиент остаётся на закрытом loop → "Event loop is closed".
+    """
+    global _client, _client_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _client is None or _client.is_closed or _client_loop is not loop:
         _client = httpx.AsyncClient(http2=True, timeout=10.0)
+        _client_loop = loop
     return _client
 
 
@@ -155,21 +166,26 @@ async def send_push_async(
         "apns-priority": str(priority),
         "apns-push-type": "alert",
     }
-    url = f"{APNS_HOST}/3/device/{device_token}"
-
-    try:
-        client = _get_client()
-        resp = await client.post(url, headers=headers, content=json.dumps(aps_body))
-        if resp.status_code == 200:
-            return True
-        logger.warning(
-            "APNs %s for %s: %s",
-            resp.status_code, device_token[:12], resp.text[:200],
-        )
-        return False
-    except Exception as e:
-        logger.error("APNs request failed for %s: %s", device_token[:12], e)
-        return False
+    body_json = json.dumps(aps_body)
+    # Основной шлюз + фолбэк на другой при BadDeviceToken (токен из другой среды:
+    # TestFlight/App Store = production, Xcode-сборка = sandbox).
+    alt_host = _APNS_SANDBOX_HOST if APNS_HOST == _APNS_PROD_HOST else _APNS_PROD_HOST
+    client = _get_client()
+    for attempt, host in enumerate((APNS_HOST, alt_host)):
+        url = f"{host}/3/device/{device_token}"
+        try:
+            resp = await client.post(url, headers=headers, content=body_json)
+            if resp.status_code == 200:
+                return True
+            if attempt == 0 and resp.status_code == 400 and "BadDeviceToken" in resp.text:
+                logger.info("APNs BadDeviceToken on primary for %s — retry alt gateway", device_token[:12])
+                continue
+            logger.warning("APNs %s for %s: %s", resp.status_code, device_token[:12], resp.text[:200])
+            return False
+        except Exception as e:
+            logger.error("APNs request failed (%s) for %s: %s", host, device_token[:12], e)
+            return False
+    return False
 
 
 # ---------------------------------------------------------------------------

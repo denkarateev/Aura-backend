@@ -47,6 +47,13 @@ TIP_MIN_PAYOUT_RUB = int(os.getenv("TIP_MIN_PAYOUT_RUB", "100"))
 LLM_API_BASE = os.getenv("LLM_API_BASE", "https://api.openai.com/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
+# Стиль API: "chat" — OpenAI Chat Completions (/chat/completions);
+# "responses" — OpenAI Responses API (напр. Kie.ai /codex/v1/responses → gpt-5-4).
+LLM_API_STYLE = os.getenv("LLM_API_STYLE", "chat").strip().lower()
+# Reasoning-усилие для Responses API (low/medium/high). На Kie дешёвых моделей
+# нет (только gpt-5-4/5-5), поэтому экономим усилием: low ≈ кратно дешевле
+# на вызов, для SMM-текстов и CRM-инсайтов качества хватает.
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low").strip().lower()
 
 # 2GIS Catalog API — real-time venue busyness ("congestion").
 # Get a demo key at https://platform.2gis.ru (self-service, instant).
@@ -55,11 +62,22 @@ DGIS_API_KEY = os.getenv("DGIS_API_KEY", "")
 # Telegram bot — busyness polling for brand managers.
 # Create bot via @BotFather, paste HTTP API token here.
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+
+# Telegram channel bot — автопостинг одобренных SMM-черновиков в @ember_beta.
+# Отдельный бот и отдельный токен: EMBER_CHANNEL_BOT_TOKEN — токен от @BotFather,
+# EMBER_CHANNEL_CHAT_ID — числовой ID канала (напр. -1001234567890) или @ember_beta.
+# Если хоть одно значение пустое — постинг не производится (endpoint вернёт 400).
+EMBER_CHANNEL_BOT_TOKEN = os.getenv("EMBER_CHANNEL_BOT_TOKEN", "")
+EMBER_CHANNEL_CHAT_ID = os.getenv("EMBER_CHANNEL_CHAT_ID", "")
 TELEGRAM_BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "hooka3_busyness_bot")
 # Polling cadence: every N minutes during these Moscow hours.
 BUSYNESS_POLL_INTERVAL_MIN = int(os.getenv("BUSYNESS_POLL_INTERVAL_MIN", "30"))
 BUSYNESS_POLL_HOUR_START = int(os.getenv("BUSYNESS_POLL_HOUR_START", "14"))  # 14:00 MSK
 BUSYNESS_POLL_HOUR_END = int(os.getenv("BUSYNESS_POLL_HOUR_END", "2"))       # 02:00 MSK next day
+
+# Public base URL of this server — used to build the iiko webhook URL that
+# lounge managers paste into iikoWeb notification settings.
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://188.253.19.166:8000")
 
 # Pack catalog — price / comp / hookah-count — kept in sync with iOS BundleTier.
 BUNDLE_TIERS = {
